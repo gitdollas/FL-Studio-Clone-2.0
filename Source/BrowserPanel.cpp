@@ -248,23 +248,32 @@ public:
         }
 
         g.setFont (juce::FontOptions (13.0f));
-        const float tx = 14.0f;
-
-        if (e.isUp)
-        {
-            g.setColour (fltheme::dimText);
-            g.drawText ("..  up", (int) tx, 0, w - (int) tx, h, juce::Justification::centredLeft);
-            return;
-        }
+        const float indent = 6.0f + (float) e.depth * 14.0f;
+        float tx = indent;
 
         if (e.isDir)
         {
+            g.setColour (fltheme::dimText);
+            juce::Path arrow;
+
+            if (e.expanded)
+                arrow.addTriangle (tx, h * 0.36f, tx + 8.0f, h * 0.36f, tx + 4.0f, h * 0.64f);
+            else
+                arrow.addTriangle (tx + 1.5f, h * 0.28f, tx + 7.0f, h * 0.5f, tx + 1.5f, h * 0.72f);
+
+            g.fillPath (arrow);
+            tx += 12.0f;
+
             g.setColour (fltheme::accentBright);
             juce::Path folder;
             folder.addRoundedRectangle (tx, h * 0.32f, 9.0f, 7.0f, 1.5f);
             g.fillPath (folder);
             g.fillRect (tx, h * 0.26f, 4.5f, 2.5f);
-            g.drawText (e.file.getFileName(), (int) tx + 15, 0, w - (int) tx - 15 - 44, h,
+            tx += 15.0f;
+
+            g.setColour (fltheme::rowText);
+            g.drawText (e.file.getFileName(), (int) tx, 0,
+                        juce::jmax (30, w - (int) tx - 44), h,
                         juce::Justification::centredLeft);
 
             if (e.itemCount >= 0)
@@ -278,25 +287,19 @@ public:
         }
 
         g.setColour (e.file == owner.selectedFile ? juce::Colours::white : fltheme::rowText);
-        g.drawText (e.file.getFileName(), (int) tx, 0, w - (int) tx, h,
+        g.drawText (e.file.getFileName(), (int) tx + 8, 0, w - (int) tx - 8, h,
                     juce::Justification::centredLeft);
     }
 
-    void listBoxItemClicked (int row, const juce::MouseEvent&) override
+    void listBoxItemClicked (int row, const juce::MouseEvent& e) override
     {
         if (row < 0 || row >= (int) owner.entries.size())
             return;
 
-        const auto& e = owner.entries[(size_t) row];
+        const auto& en = owner.entries[(size_t) row];
 
-        if (e.isUp)
-        {
-            owner.goUp();
-            return;
-        }
-
-        if (e.isDir)
-            owner.descend (e.file);
+        if (en.isDir && ! e.mods.isPopupMenu())
+            owner.toggleExpandDir (row);
     }
 
     void selectedRowsChanged (int lastRowSelected) override
@@ -420,72 +423,96 @@ void BrowserPanel::refreshEntries()
     entries.clear();
     selectedFile = juce::File();
 
-    if (selectedRoot >= 0)
+    if (selectedRoot < 0)
     {
-        const auto rootDir = currentRoots[(size_t) selectedRoot].dir;
-
-        if (currentDir != rootDir)
-            entries.push_back ({ currentDir.getParentDirectory(), true, true });
-
-        if (currentDir.isDirectory())
-        {
-            std::vector<Entry> dirs, files;
-
-            for (juce::DirectoryIterator it (currentDir, false); it.next();)
-            {
-                auto f = it.getFile();
-
-                if (f.isHidden())
-                    continue;
-
-                if (f.isDirectory())
-                    dirs.push_back ({ f, true });
-                else if (BrowserFileFilter::extensionOf (f))
-                    files.push_back ({ f, false });
-            }
-
-            auto byName = [] (const Entry& a, const Entry& b)
-            {
-                return a.file.getFileName().compareIgnoreCase (b.file.getFileName()) < 0;
-            };
-
-            for (auto& d : dirs)
-            {
-                int n = 0;
-
-                for (juce::DirectoryIterator cit (d.file, false); cit.next();)
-                {
-                    auto c = cit.getFile();
-
-                    if (! c.isHidden() && (c.isDirectory() || BrowserFileFilter::extensionOf (c)))
-                        ++n;
-                }
-
-                d.itemCount = n;
-            }
-
-            std::sort (dirs.begin(), dirs.end(), byName);
-            std::sort (files.begin(), files.end(), byName);
-            entries.insert (entries.end(), dirs.begin(), dirs.end());
-            entries.insert (entries.end(), files.begin(), files.end());
-        }
+        contentList.updateContent();
+        contentList.deselectAllRows();
+        crumb.setText ("-", juce::dontSendNotification);
+        return;
     }
+
+    const auto rootDir = currentRoots[(size_t) selectedRoot].dir;
+    currentDir = rootDir;
+
+    std::function<void (const juce::File&, int)> walk = [&] (const juce::File& dir, int depth)
+    {
+        std::vector<Entry> dirs, files;
+
+        for (juce::DirectoryIterator it (dir, false); it.next();)
+        {
+            auto f = it.getFile();
+
+            if (f.isHidden())
+                continue;
+
+            if (f.isDirectory())
+                dirs.push_back ({ f, true, false, -1, depth, false });
+            else if (BrowserFileFilter::extensionOf (f))
+                files.push_back ({ f, false, false, -1, depth, false });
+        }
+
+        auto byName = [] (const Entry& a, const Entry& b)
+        {
+            return a.file.getFileName().compareIgnoreCase (b.file.getFileName()) < 0;
+        };
+
+        std::sort (dirs.begin(), dirs.end(), byName);
+        std::sort (files.begin(), files.end(), byName);
+
+        for (auto& d : dirs)
+        {
+            int n = 0;
+
+            for (juce::DirectoryIterator cit (d.file, false); cit.next();)
+            {
+                auto c = cit.getFile();
+
+                if (! c.isHidden() && (c.isDirectory() || BrowserFileFilter::extensionOf (c)))
+                    ++n;
+            }
+
+            d.itemCount = n;
+
+            auto expIt = expandedPaths.find (d.file.getFullPathName());
+            d.expanded = expIt != expandedPaths.end() && expIt->second;
+        }
+
+        entries.insert (entries.end(), dirs.begin(), dirs.end());
+        entries.insert (entries.end(), files.begin(), files.end());
+
+        for (const auto& d : dirs)
+            if (d.expanded)
+                walk (d.file, depth + 1);
+    };
+
+    if (rootDir.isDirectory())
+        walk (rootDir, 0);
 
     contentList.updateContent();
     contentList.deselectAllRows();
 
-    juce::String pathText;
+    crumb.setText (currentRoots[(size_t) selectedRoot].name, juce::dontSendNotification);
+}
 
-    if (selectedRoot >= 0)
-    {
-        pathText = currentRoots[(size_t) selectedRoot].name;
-        const auto rel = currentDir.getRelativePathFrom (currentRoots[(size_t) selectedRoot].dir);
+void BrowserPanel::toggleExpandDir (int row)
+{
+    if (row < 0 || row >= (int) entries.size())
+        return;
 
-        if (rel.isNotEmpty() && rel != ".")
-            pathText += "  /  " + rel.replaceCharacter ('\\', '/');
-    }
+    const auto& e = entries[(size_t) row];
 
-    crumb.setText (pathText.isEmpty() ? "-" : pathText, juce::dontSendNotification);
+    if (! e.isDir)
+        return;
+
+    auto key = e.file.getFullPathName();
+    auto it = expandedPaths.find (key);
+
+    if (it == expandedPaths.end())
+        expandedPaths[key] = true;
+    else
+        it->second = ! it->second;
+
+    refreshEntries();
 }
 
 void BrowserPanel::selectionChangedInContent (int row)
@@ -517,7 +544,12 @@ void BrowserPanel::previewRequested (const juce::File& f)
         return;
 
     if (f.hasFileExtension (".mid;.midi"))
+    {
+        if (onStatus)
+            onStatus ("MIDI file - drag it onto a channel or the rack");
+
         return;
+    }
 
     if (f == engine.currentPreviewFile())
         engine.retriggerPreview();

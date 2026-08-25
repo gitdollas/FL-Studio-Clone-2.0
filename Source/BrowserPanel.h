@@ -50,6 +50,8 @@ private:
         bool isDir = false;
         bool isUp = false;
         int itemCount = -1;
+        int depth = 0;
+        bool expanded = false;
     };
 
     class FolderRow;
@@ -67,6 +69,7 @@ private:
     void descend (const juce::File& dir);
     void goUp();
     void refreshEntries();
+    void toggleExpandDir (int row);
     void selectionChangedInContent (int row);
 
     bool addRootFolder (const juce::File& dir);
@@ -106,6 +109,7 @@ private:
 
     juce::Label crumb;
     std::vector<Entry> entries;
+    std::map<juce::String, bool> expandedPaths;
     juce::File selectedFile;
     juce::File currentDir;
     int selectedRoot = -1;

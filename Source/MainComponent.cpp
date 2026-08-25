@@ -1,11 +1,24 @@
 #include "MainComponent.h"
+#include "ProjectIO.h"
 
 MainComponent::MainComponent()
     : browser (engine, [this] (const juce::String& s) { statusBar.setText (s, juce::dontSendNotification); }),
       rack (project, engine,
             [this] { return browser.getSelectedFile(); },
-            [this] (const juce::String& s) { statusBar.setText (s, juce::dontSendNotification); }),
-      transport (project, engine, [this] { rack.rebuild(); })
+            [this] (const juce::String& s) { statusBar.setText (s, juce::dontSendNotification); },
+            [this] (int ch) { openPianoRoll (ch); }),
+      transport (project, engine,
+                 [this]
+                 {
+                     rack.rebuild();
+
+                     if (pianoRoll != nullptr && rollChannel >= 0)
+                         pianoRoll->setChannel (rollChannel);
+                 },
+                 [this] (int m) { setPlayMode (m); }),
+      playlist (project, engine,
+                [this] { rack.rebuild(); transport.refresh(); },
+                [this] (const juce::String& s) { statusBar.setText (s, juce::dontSendNotification); })
 {
     setLookAndFeel (&theme);
 
@@ -15,6 +28,7 @@ MainComponent::MainComponent()
     addAndMakeVisible (transport);
     addAndMakeVisible (browser);
     addAndMakeVisible (rack);
+    addAndMakeVisible (playlist);
 
     statusBar.setText ("Ready", juce::dontSendNotification);
     statusBar.setColour (juce::Label::textColourId, fltheme::dimText);
@@ -54,20 +68,306 @@ void MainComponent::resized()
     {
         browser.setVisible (true);
         browser.setBounds (b.removeFromLeft (280));
-        rack.setBounds (b);
     }
     else
     {
         browser.setVisible (false);
-        rack.setBounds (b);
     }
+
+    const bool rollOpen = pianoRoll != nullptr && rollChannel >= 0;
+
+    if (project.playMode == 1)
+    {
+        const int topH = juce::jlimit (180,
+                                       juce::jmax (180, b.getHeight() - 140),
+                                       (int) ((float) b.getHeight() * 0.55f));
+        playlist.setVisible (true);
+        playlist.setBounds (b.removeFromTop (topH));
+
+        if (rollOpen)
+        {
+            rack.setVisible (false);
+            pianoRoll->setBounds (b);
+        }
+        else
+        {
+            rack.setVisible (true);
+            rack.setBounds (b);
+        }
+    }
+    else
+    {
+        playlist.setVisible (false);
+
+        if (rollOpen)
+        {
+            rack.setVisible (false);
+            pianoRoll->setBounds (b);
+        }
+        else
+        {
+            rack.setVisible (true);
+            rack.setBounds (b);
+        }
+    }
+}
+
+void MainComponent::openPianoRoll (int channelIndex)
+{
+    if (channelIndex < 0 || channelIndex >= (int) project.channels.size())
+        return;
+
+    if (pianoRoll == nullptr)
+    {
+        pianoRoll = std::make_unique<PianoRoll> (
+            project, engine,
+            [this] { closePianoRoll(); },
+            [this] (const juce::String& s) { statusBar.setText (s, juce::dontSendNotification); });
+        addAndMakeVisible (*pianoRoll);
+    }
+
+    rollChannel = channelIndex;
+    pianoRoll->setVisible (true);
+    pianoRoll->setChannel (channelIndex);
+    resized();
+
+    if (! engine.isPlaying())
+    {
+        const int step = engine.currentStep();
+        pianoRoll->setPlayColumn (step >= 0 ? step : -1);
+    }
+
+    statusBar.setText ("piano roll: " + project.channels[(size_t) channelIndex].name,
+                       juce::dontSendNotification);
+}
+
+void MainComponent::closePianoRoll()
+{
+    rollChannel = -1;
+
+    if (pianoRoll != nullptr)
+        pianoRoll->setVisible (false);
+
+    resized();
+    statusBar.setText ("Ready", juce::dontSendNotification);
+}
+
+void MainComponent::newProject()
+{
+    const bool hasContent = ! project.channels.empty()
+                            || project.patterns.size() > 1
+                            || ! project.playlist.clips.empty();
+
+    auto doReset = [this]
+    {
+        project = Project();
+        currentProjectFile = juce::File();
+        applyProjectToUi();
+
+        if (auto* w = findParentComponentOfClass<juce::DocumentWindow>())
+            w->setName ("FL Studio Clone");
+
+        statusBar.setText ("New project", juce::dontSendNotification);
+    };
+
+    if (! hasContent)
+    {
+        doReset();
+        return;
+    }
+
+    auto* aw = new juce::AlertWindow ("New project",
+                                      "Discard the current project?", juce::AlertWindow::NoIcon);
+    aw->addButton ("Discard", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    aw->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    aw->enterModalState (true,
+        juce::ModalCallbackFunction::create (
+            [sp = juce::Component::SafePointer<juce::AlertWindow> (aw), doReset] (int res)
+            {
+                if (res == 1 && sp != nullptr)
+                    doReset();
+            }),
+        true);
+}
+
+void MainComponent::openProject()
+{
+    auto startDir = currentProjectFile.existsAsFile()
+                        ? currentProjectFile.getParentDirectory()
+                        : juce::File::getSpecialLocation (juce::File::userHomeDirectory);
+
+    projectChooser = std::make_unique<juce::FileChooser> ("Open project", startDir, "*.flclone");
+    projectChooser->launchAsync (juce::FileBrowserComponent::openMode
+                                   | juce::FileBrowserComponent::canSelectFiles,
+                                 [this] (const juce::FileChooser& fc)
+                                 {
+                                     auto f = fc.getResult();
+
+                                     if (! f.existsAsFile())
+                                         return;
+
+                                     auto res = ProjectIO::loadProject (project, engine, f);
+
+                                     if (res.error.isNotEmpty())
+                                     {
+                                         statusBar.setText (res.error, juce::dontSendNotification);
+                                         return;
+                                     }
+
+                                     currentProjectFile = f;
+                                     applyProjectToUi();
+                                     statusBar.setText (res.warning.isEmpty()
+                                                            ? "opened: " + f.getFileName()
+                                                            : "opened: " + f.getFileName()
+                                                                  + "  (" + res.warning + ")",
+                                                        juce::dontSendNotification);
+                                 });
+}
+
+void MainComponent::doSaveProject (bool forceDialog)
+{
+    if (! forceDialog && currentProjectFile.existsAsFile())
+    {
+        auto res = ProjectIO::saveProject (project, currentProjectFile);
+        statusBar.setText (res.error.isEmpty() ? "saved: " + currentProjectFile.getFileName()
+                                               : res.error,
+                           juce::dontSendNotification);
+        return;
+    }
+
+    auto startFile = currentProjectFile.existsAsFile()
+                         ? currentProjectFile
+                         : juce::File::getSpecialLocation (juce::File::userHomeDirectory)
+                               .getChildFile ("untitled.flclone");
+
+    projectChooser = std::make_unique<juce::FileChooser> ("Save project", startFile, "*.flclone");
+    projectChooser->launchAsync (juce::FileBrowserComponent::saveMode
+                                   | juce::FileBrowserComponent::canSelectFiles,
+                                 [this] (const juce::FileChooser& fc)
+                                 {
+                                     auto f = fc.getResult();
+
+                                     if (f.getFileName().isEmpty())
+                                         return;
+
+                                     if (! f.hasFileExtension (".flclone"))
+                                         f = f.withFileExtension ("flclone");
+
+                                     auto res = ProjectIO::saveProject (project, f);
+
+                                     if (res.error.isNotEmpty())
+                                     {
+                                         statusBar.setText (res.error, juce::dontSendNotification);
+                                         return;
+                                     }
+
+                                     currentProjectFile = f;
+                                     updateWindowTitle();
+                                     statusBar.setText ("saved: " + f.getFileName(),
+                                                        juce::dontSendNotification);
+                                 });
+}
+
+void MainComponent::applyProjectToUi()
+{
+    engine.stopPreview();
+    engine.stop();
+    closePianoRoll();
+    engine.setBpm (project.bpm);
+    engine.sync (project);
+    transport.setPlayModeDisplay (project.playMode);
+    transport.refresh();
+    rack.rebuild();
+    playlist.resetForProject();
+    updateWindowTitle();
+    resized();
+}
+
+void MainComponent::updateWindowTitle()
+{
+    if (auto* w = findParentComponentOfClass<juce::DocumentWindow>())
+    {
+        auto name = juce::String ("FL Studio Clone");
+
+        if (currentProjectFile.existsAsFile())
+            name += " - " + currentProjectFile.getFileName();
+
+        w->setName (name);
+    }
+}
+
+void MainComponent::setPlayMode (int m)
+{
+    m = juce::jlimit (0, 1, m);
+
+    if (m == project.playMode)
+        return;
+
+    project.playMode = m;
+    engine.sync (project);
+    transport.setPlayModeDisplay (m);
+    transport.refresh();
+    resized();
+    statusBar.setText (m == 1 ? "SONG mode" : "PATTERN mode", juce::dontSendNotification);
+}
+
+int MainComponent::rackStepForSong (int globalStep) const
+{
+    if (globalStep < 0 || project.currentPattern < 0
+        || project.currentPattern >= (int) project.patterns.size())
+        return -1;
+
+    for (const auto& c : project.playlist.clips)
+    {
+        if (c.patternIndex != project.currentPattern)
+            continue;
+
+        const int start = c.bar * 16;
+        const int len = project.patterns[(size_t) c.patternIndex].numSteps;
+
+        if (globalStep >= start && globalStep < start + len)
+            return (globalStep - start) % len;
+    }
+
+    return -1;
 }
 
 bool MainComponent::keyPressed (const juce::KeyPress& key)
 {
+    if (key.getModifiers().isCommandDown())
+    {
+        switch (key.getKeyCode())
+        {
+            case 'n':
+            case 'N':
+                newProject();
+                return true;
+
+            case 'o':
+            case 'O':
+                openProject();
+                return true;
+
+            case 's':
+            case 'S':
+                doSaveProject (false);
+                return true;
+
+            default:
+                break;
+        }
+    }
+
     if (key == juce::KeyPress::escapeKey)
     {
         engine.stopPreview();
+
+        if (pianoRoll != nullptr && rollChannel >= 0)
+        {
+            closePianoRoll();
+            return true;
+        }
+
         engine.stop();
         transport.refresh();
         statusBar.setText ("Ready", juce::dontSendNotification);
@@ -97,7 +397,24 @@ void MainComponent::timerCallback()
     if (step != lastStep)
     {
         lastStep = step;
-        rack.setPlayColumn (step);
+
+        if (project.playMode == 1)
+        {
+            playlist.setPlayBar (step >= 0 ? step / 16 : -1);
+            rack.setPlayColumn (rackStepForSong (step));
+
+            if (pianoRoll != nullptr && rollChannel >= 0)
+                pianoRoll->setPlayColumn (rackStepForSong (step));
+        }
+        else
+        {
+            playlist.setPlayBar (-1);
+            rack.setPlayColumn (step);
+
+            if (pianoRoll != nullptr && rollChannel >= 0)
+                pianoRoll->setPlayColumn (step < project.current().numSteps ? step : -1);
+        }
+
         rack.refreshPlayingHighlight();
     }
 
@@ -116,9 +433,9 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
     switch (index)
     {
         case 0:
-            m.addItem ("New project", false, false, {});
-            m.addItem ("Open project...", false, false, {});
-            m.addItem ("Save project", false, false, {});
+            m.addItem (fileNew, "New project");
+            m.addItem (fileOpen, "Open project...");
+            m.addItem (fileSave, "Save project");
             m.addSeparator();
             m.addItem (fileExit, "Exit");
             break;
@@ -161,6 +478,18 @@ void MainComponent::menuItemSelected (int id, int)
 {
     switch (id)
     {
+        case fileNew:
+            newProject();
+            break;
+
+        case fileOpen:
+            openProject();
+            break;
+
+        case fileSave:
+            doSaveProject (false);
+            break;
+
         case fileExit:
             juce::JUCEApplicationBase::quit();
             break;

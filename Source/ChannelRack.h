@@ -15,7 +15,8 @@ class ChannelRack : public juce::Component,
 public:
     ChannelRack (Project& project, AudioEngine& engine,
                  std::function<juce::File()> getBrowserFile,
-                 std::function<void (const juce::String&)> onStatus);
+                 std::function<void (const juce::String&)> onStatus,
+                 std::function<void (int)> onOpenRoll);
 
     ~ChannelRack() override;
 
@@ -39,6 +40,8 @@ private:
 
     void addChannelFromFile (const juce::File& file);
     void replaceChannel (int index, const juce::File& file);
+    void importMidiAsChannels (const juce::File& file);
+    void importMidiIntoChannel (int index, const juce::File& file);
     void swapWithBrowser (int index);
     void applyDrop (const juce::StringArray& paths, juce::Point<int> localPos);
     int rowAtPoint (juce::Point<int> p) const;
@@ -63,6 +66,7 @@ private:
     AudioEngine& engine;
     std::function<juce::File()> browserFile;
     std::function<void (const juce::String&)> onStatus;
+    std::function<void (int)> onOpenRoll;
 
     class RowsHolder : public juce::Component
     {

@@ -19,6 +19,9 @@ public:
     juce::AudioDeviceManager& getDeviceManager() { return deviceManager; }
     SampleData loadSample (const juce::File& file);
 
+    static juce::File settingsFile();
+    void saveSettings();
+
     void playPreview (const juce::File&);
     void retriggerPreview();
     void stopPreview();
@@ -33,6 +36,8 @@ public:
     void audition (const Channel& channel);
 
 private:
+    void syncPattern (const Project& project);
+    void syncSong (const Project& project);
     juce::AudioDeviceManager deviceManager;
     juce::AudioSourcePlayer player;
     juce::AudioFormatManager formatManager;

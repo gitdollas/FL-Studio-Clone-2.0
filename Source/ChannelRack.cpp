@@ -1,5 +1,6 @@
 #include "ChannelRack.h"
 #include "BrowserPanel.h"
+#include "MidiImport.h"
 #include "Theme.h"
 
 ChannelRack::~ChannelRack() = default;
@@ -28,12 +29,40 @@ class ChannelRack::Grid : public juce::Component
             g.setColour (groupA ? juce::Colour (0xffa02c2c) : juce::Colour (0xff7a2020));
             g.fillRoundedRectangle (cell, 3.0f);
 
-            if (pat.getStep (ch, s))
+            if (! pat.hasStep (ch, s))
+                continue;
+
+            g.setColour (juce::Colour (0xffff7a3c));
+            g.fillRoundedRectangle (cell.reduced (1.0f), 3.0f);
+            g.setColour (juce::Colour (0x80ffc08a));
+            g.drawRoundedRectangle (cell.reduced (1.0f), 3.0f, 1.5f);
+
+            if (auto* pitches = pat.pitchesAt (ch, s))
             {
-                g.setColour (juce::Colour (0xffff7a3c));
-                g.fillRoundedRectangle (cell.reduced (1.0f), 3.0f);
-                g.setColour (juce::Colour (0x80ffc08a));
-                g.drawRoundedRectangle (cell.reduced (1.0f), 3.0f, 1.5f);
+                int firstNonZero = 0;
+                int nonZeroCount = 0;
+
+                for (int p : *pitches)
+                {
+                    if (p != 0)
+                    {
+                        if (nonZeroCount == 0)
+                            firstNonZero = p;
+
+                        ++nonZeroCount;
+                    }
+                }
+
+                if (nonZeroCount > 0)
+                {
+                    const juce::String text = (nonZeroCount > 1 ? juce::String (nonZeroCount) + "*"
+                                                  : (firstNonZero > 0 ? "+" : "")
+                                                        + juce::String (firstNonZero));
+                    g.setColour (juce::Colours::white.withAlpha (0.95f));
+                    g.setFont (juce::FontOptions (10.0f, juce::Font::bold));
+                    g.drawText (text, cell.toNearestInt().reduced (3),
+                                juce::Justification::bottomRight);
+                }
             }
         }
 
@@ -68,12 +97,18 @@ class ChannelRack::Grid : public juce::Component
                                        (int) ((float) e.x / ((float) getWidth() / (float) pat.numSteps)));
 
         if (e.mods.isRightButtonDown())
-            pat.setStep (ch, step, false);
+            pat.clearStep (ch, step);
         else
-            pat.setStep (ch, step, ! pat.getStep (ch, step));
+            pat.toggleStep (ch, step);
 
         owner.engine.sync (owner.project);
         repaint();
+    }
+
+    void mouseDoubleClick (const juce::MouseEvent&) override
+    {
+        if (owner.onOpenRoll)
+            owner.onOpenRoll (ch);
     }
 
 private:
@@ -137,13 +172,15 @@ private:
 
 ChannelRack::ChannelRack (Project& projectIn, AudioEngine& engineIn,
                           std::function<juce::File()> getBrowserFile,
-                          std::function<void (const juce::String&)> statusCb)
+                          std::function<void (const juce::String&)> statusCb,
+                          std::function<void (int)> openRollCb)
     : project (projectIn), engine (engineIn),
-      browserFile (std::move (getBrowserFile)), onStatus (std::move (statusCb))
+      browserFile (std::move (getBrowserFile)), onStatus (std::move (statusCb)),
+      onOpenRoll (std::move (openRollCb))
 {
     addAndMakeVisible (viewport);
     viewport.setViewedComponent (&holder, false);
-    viewport.setScrollBarsShown (true, false);
+    viewport.setScrollBarsShown (true, true);
 
     addChannelBtn.setColour (juce::TextButton::buttonColourId, fltheme::sectionHead);
     addChannelBtn.setColour (juce::TextButton::textColourOffId, fltheme::accent);
@@ -192,8 +229,11 @@ void ChannelRack::resized()
 void ChannelRack::layoutRows()
 {
     const int n = (int) grids.size();
+    const int steps = juce::jmax (16, project.current().numSteps);
+    const int minCell = 26;
+    const int contentMin = nameWidth + ledWidth + knobWidth + steps * minCell + 24;
     const int width = juce::jmax (viewport.getWidth() - viewport.getScrollBarThickness(),
-                                  nameWidth + ledWidth + knobWidth + 320);
+                                  contentMin);
     const int height = n * rowHeight + rowHeight;
 
     holder.setSize (width, height);
@@ -213,6 +253,12 @@ void ChannelRack::layoutRows()
 
 void ChannelRack::addChannelFromFile (const juce::File& file)
 {
+    if (MidiImport::isMidiFile (file))
+    {
+        importMidiAsChannels (file);
+        return;
+    }
+
     SampleData data = engine.loadSample (file);
 
     if (! data.loaded())
@@ -241,6 +287,8 @@ void ChannelRack::showChannelMenu (int index, juce::Component* target)
     m.addItem (1, "Audition");
     m.addItem (2, "Rename...");
     m.addSeparator();
+    m.addItem (4, "Piano roll");
+    m.addSeparator();
     m.addItem (3, "Delete");
 
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target),
@@ -251,11 +299,16 @@ void ChannelRack::showChannelMenu (int index, juce::Component* target)
 
                          auto& ch = project.channels[(size_t) index];
 
-                         if (result == 1)
+                          if (result == 1)
+                          {
+                              engine.audition (ch);
+                          }
+                         else if (result == 4)
                          {
-                             engine.audition (ch);
+                             if (onOpenRoll)
+                                 onOpenRoll (index);
                          }
-                         else if (result == 2)
+                          else if (result == 2)
                          {
                              auto* aw = new juce::AlertWindow ("Rename channel", "New name:",
                                                                juce::AlertWindow::NoIcon);
@@ -397,20 +450,29 @@ int ChannelRack::rowAtPoint (juce::Point<int> p) const
 
 void ChannelRack::applyDrop (const juce::StringArray& paths, juce::Point<int> localPos)
 {
-    juce::StringArray valid;
+    juce::StringArray audio, midiFiles;
 
     for (const auto& p : paths)
     {
         juce::File f (p);
 
-        if (f.existsAsFile() && BrowserFileFilter::extensionOf (f))
-            valid.add (p);
+        if (! f.existsAsFile())
+            continue;
+
+        if (MidiImport::isMidiFile (f))
+        {
+            midiFiles.add (p);
+            continue;
+        }
+
+        if (BrowserFileFilter::extensionOf (f))
+            audio.add (p);
     }
 
-    if (valid.isEmpty())
+    if (audio.isEmpty() && midiFiles.isEmpty())
     {
         if (onStatus && ! paths.isEmpty())
-            onStatus ("drop contained no usable audio files");
+            onStatus ("drop contained no usable files");
 
         setHoverRow (-1);
         return;
@@ -418,13 +480,113 @@ void ChannelRack::applyDrop (const juce::StringArray& paths, juce::Point<int> lo
 
     const int target = rowAtPoint (localPos);
 
-    if (target >= 0 && valid.size() == 1)
-        replaceChannel (target, juce::File (valid[0]));
+    if (midiFiles.size() == 1 && target >= 0)
+    {
+        importMidiIntoChannel (target, juce::File (midiFiles[0]));
+        setHoverRow (-1);
+        return;
+    }
+
+    if (target >= 0 && audio.size() == 1 && midiFiles.isEmpty())
+    {
+        replaceChannel (target, juce::File (audio[0]));
+    }
     else
-        for (const auto& v : valid)
+    {
+        for (const auto& v : audio)
             addChannelFromFile (juce::File (v));
 
+        for (const auto& m : midiFiles)
+            importMidiAsChannels (juce::File (m));
+    }
+
     setHoverRow (-1);
+}
+
+void ChannelRack::importMidiAsChannels (const juce::File& file)
+{
+    auto tracks = MidiImport::parseFile (file);
+
+    if (tracks.empty())
+    {
+        if (onStatus)
+            onStatus ("no notes found in: " + file.getFileName());
+
+        return;
+    }
+
+    int neededBars = 1;
+
+    for (const auto& t : tracks)
+        neededBars = juce::jmax (neededBars, (t.maxStep + 16) / 16);
+
+    Pattern& pat = project.current();
+    pat.setNumBars (juce::jmax (pat.numBars(), juce::jmin (neededBars, Pattern::maxBars)));
+
+    int added = 0;
+
+    for (const auto& t : tracks)
+    {
+        if ((int) project.channels.size() >= 32)
+            break;
+
+        Channel ch;
+        ch.name = file.getFileNameWithoutExtension() + " [" + t.name + "]";
+        ch.file = file;
+
+        const int chIdx = (int) project.channels.size();
+        project.channels.push_back (std::move (ch));
+
+        for (auto& [step, pitches] : t.notes)
+            for (int p : pitches)
+                pat.addNote (chIdx, step, p);
+
+        ++added;
+    }
+
+    engine.sync (project);
+    rebuild();
+
+    if (onStatus)
+        onStatus ("MIDI import: " + juce::String (added)
+                  + " channel(s) - drop samples on them to hear");
+}
+
+void ChannelRack::importMidiIntoChannel (int index, const juce::File& file)
+{
+    if (index < 0 || index >= (int) project.channels.size())
+        return;
+
+    auto tracks = MidiImport::parseFile (file);
+
+    if (tracks.empty())
+    {
+        if (onStatus)
+            onStatus ("no notes found in: " + file.getFileName());
+
+        return;
+    }
+
+    Pattern& pat = project.current();
+    int maxStep = -1;
+
+    for (const auto& t : tracks)
+        for (auto& [step, pitches] : t.notes)
+        {
+            for (int p : pitches)
+                pat.addNote (index, step, p);
+
+            maxStep = juce::jmax (maxStep, step);
+        }
+
+    const int neededBars = (maxStep + 16) / 16;
+    pat.setNumBars (juce::jmax (pat.numBars(), juce::jmin (neededBars, Pattern::maxBars)));
+
+    engine.sync (project);
+    rebuild();
+
+    if (onStatus)
+        onStatus ("MIDI imported into " + project.channels[(size_t) index].name);
 }
 
 void ChannelRack::swapWithBrowser (int index)
@@ -447,6 +609,12 @@ void ChannelRack::swapWithBrowser (int index)
 
 void ChannelRack::replaceChannel (int index, const juce::File& file)
 {
+    if (MidiImport::isMidiFile (file))
+    {
+        importMidiIntoChannel (index, file);
+        return;
+    }
+
     if (index < 0 || index >= (int) project.channels.size())
         return;
 

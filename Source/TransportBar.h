@@ -11,12 +11,14 @@ class TransportBar : public juce::Component
 {
 public:
     TransportBar (Project& project, AudioEngine& engine,
-                  std::function<void()> onPatternChanged);
+                  std::function<void()> onPatternChanged,
+                  std::function<void (int)> onModeChanged);
 
     void resized() override;
     void paint (juce::Graphics&) override;
 
     void refresh();
+    void setPlayModeDisplay (int m);
 
 private:
     class IconButton : public juce::Button
@@ -39,6 +41,9 @@ private:
         void mouseUp (const juce::MouseEvent&) override;
         void mouseDoubleClick (const juce::MouseEvent&) override;
 
+        std::function<void (double)> bpmEdited;
+        std::function<void()> bpmEditEnded;
+
     private:
         Project& project;
         AudioEngine& engine;
@@ -59,6 +64,10 @@ private:
     {
     public:
         void paint (juce::Graphics&) override;
+        void mouseDown (const juce::MouseEvent& e) override;
+
+        int selected = 0;
+        std::function<void (int)> onPick;
     };
 
     Project& project;
@@ -70,6 +79,8 @@ private:
     BpmLcd bpmLcd { project, engine };
     PosLcd posLcd { engine };
     ModeTabs modeTabs;
+    juce::Slider bpmSlider { juce::Slider::LinearHorizontal, juce::Slider::NoTextBox };
     juce::TextButton prevPat { "<" }, nextPat { ">" }, newPat { "+" };
+    juce::TextButton barMinus { "-" }, barPlus { "+" };
     juce::Label patLabel;
 };

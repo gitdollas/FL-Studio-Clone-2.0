@@ -13,7 +13,8 @@ void styleSmallButton (juce::TextButton& b)
 }
 
 TransportBar::TransportBar (Project& projectIn, AudioEngine& engineIn,
-                            std::function<void()> onPatternChanged)
+                            std::function<void()> onPatternChanged,
+                            std::function<void (int)> onModeChanged)
     : project (projectIn), engine (engineIn), patternChanged (std::move (onPatternChanged))
 {
     addAndMakeVisible (playButton);
@@ -40,9 +41,65 @@ TransportBar::TransportBar (Project& projectIn, AudioEngine& engineIn,
     addAndMakeVisible (posLcd);
     addAndMakeVisible (modeTabs);
 
+    bpmSlider.setRange (20.0, 400.0, 0.01);
+    bpmSlider.setValue (project.bpm, juce::dontSendNotification);
+    bpmSlider.setSkewFactorFromMidPoint (120.0);
+    bpmSlider.setColour (juce::Slider::trackColourId, fltheme::sectionHead.brighter());
+    bpmSlider.setColour (juce::Slider::rotarySliderFillColourId, fltheme::accent);
+    bpmSlider.setColour (juce::Slider::thumbColourId, fltheme::accentBright);
+
+    bpmSlider.onValueChange = [this]
+    {
+        project.bpm = bpmSlider.getValue();
+        engine.setBpm (project.bpm);
+        bpmLcd.repaint();
+    };
+
+    addAndMakeVisible (bpmSlider);
+
+    bpmLcd.bpmEdited = [this] (double v)
+    {
+        bpmSlider.setValue (v, juce::dontSendNotification);
+    };
+
+    bpmLcd.bpmEditEnded = [this]
+    {
+        bpmSlider.setValue (project.bpm, juce::dontSendNotification);
+    };
+
+    modeTabs.onPick = [this, onModeChanged] (int m)
+    {
+        if (onModeChanged)
+            onModeChanged (m);
+    };
+
     styleSmallButton (prevPat);
     styleSmallButton (nextPat);
     styleSmallButton (newPat);
+    styleSmallButton (barMinus);
+    styleSmallButton (barPlus);
+
+    barMinus.onClick = [this]
+    {
+        project.current().setNumBars (project.current().numBars() - 1);
+        engine.sync (project);
+
+        if (patternChanged)
+            patternChanged();
+
+        refresh();
+    };
+
+    barPlus.onClick = [this]
+    {
+        project.current().setNumBars (project.current().numBars() + 1);
+        engine.sync (project);
+
+        if (patternChanged)
+            patternChanged();
+
+        refresh();
+    };
 
     prevPat.onClick = [this]
     {
@@ -96,6 +153,8 @@ TransportBar::TransportBar (Project& projectIn, AudioEngine& engineIn,
     addAndMakeVisible (patLabel);
     addAndMakeVisible (nextPat);
     addAndMakeVisible (newPat);
+    addAndMakeVisible (barMinus);
+    addAndMakeVisible (barPlus);
 
     refresh();
 }
@@ -116,8 +175,11 @@ void TransportBar::resized()
 
     auto mid = b.removeFromLeft (330);
     modeTabs.setBounds (mid.removeFromLeft (86).withSizeKeepingCentre (80, 30));
+    bpmSlider.setBounds (mid.withSizeKeepingCentre (juce::jmin (170, mid.getWidth()), 22));
 
-    auto right = b.removeFromRight (250);
+    auto right = b.removeFromRight (340);
+    barPlus.setBounds (right.removeFromRight (30).withSizeKeepingCentre (26, 26));
+    barMinus.setBounds (right.removeFromRight (30).withSizeKeepingCentre (26, 26));
     newPat.setBounds (right.removeFromRight (34).withSizeKeepingCentre (28, 28));
     nextPat.setBounds (right.removeFromRight (34).withSizeKeepingCentre (28, 28));
     patLabel.setBounds (right.removeFromRight (52).withSizeKeepingCentre (46, 30));
@@ -129,10 +191,18 @@ void TransportBar::resized()
 void TransportBar::refresh()
 {
     playButton.setToggleState (engine.isPlaying(), juce::dontSendNotification);
+    bpmSlider.setValue (project.bpm, juce::dontSendNotification);
     bpmLcd.repaint();
     posLcd.repaint();
+    modeTabs.repaint();
     patLabel.setText (juce::String (project.currentPattern + 1).paddedLeft ('0', 2),
                       juce::dontSendNotification);
+}
+
+void TransportBar::setPlayModeDisplay (int m)
+{
+    modeTabs.selected = m;
+    modeTabs.repaint();
 }
 
 void TransportBar::IconButton::paintButton (juce::Graphics& g, bool over, bool down)
@@ -186,15 +256,23 @@ void TransportBar::BpmLcd::mouseDrag (const juce::MouseEvent& e)
     if (dragStartBpm == 0.0)
         dragStartBpm = project.bpm;
 
-    const double delta = -(double) e.getDistanceFromDragStartY() * 0.25;
+    const double scale = e.mods.isShiftDown() ? 0.2 : 0.02;
+    const double delta = -(double) e.getDistanceFromDragStartY() * scale;
     project.bpm = juce::jlimit (20.0, 990.0, dragStartBpm + delta);
     engine.setBpm (project.bpm);
+
+    if (bpmEdited)
+        bpmEdited (project.bpm);
+
     repaint();
 }
 
 void TransportBar::BpmLcd::mouseUp (const juce::MouseEvent&)
 {
     dragStartBpm = 0.0;
+
+    if (bpmEditEnded)
+        bpmEditEnded();
 }
 
 void TransportBar::BpmLcd::mouseDoubleClick (const juce::MouseEvent&)
@@ -208,7 +286,7 @@ void TransportBar::BpmLcd::mouseDoubleClick (const juce::MouseEvent&)
     aw->enterModalState (true,
         juce::ModalCallbackFunction::create (
             [sp = juce::Component::SafePointer<juce::AlertWindow> (aw), &project = this->project,
-             &engine = this->engine] (int res)
+             &engine = this->engine, lcd = this] (int res)
             {
                 if (res == 1 && sp != nullptr)
                 {
@@ -218,7 +296,9 @@ void TransportBar::BpmLcd::mouseDoubleClick (const juce::MouseEvent&)
                     {
                         project.bpm = v;
                         engine.setBpm (v);
-                        sp->repaint();
+
+                        if (lcd != nullptr && lcd->bpmEdited)
+                            lcd->bpmEdited (v);
                     }
                 }
             }),
@@ -249,20 +329,36 @@ void TransportBar::PosLcd::paint (juce::Graphics& g)
                 juce::Justification::centred);
 }
 
+void TransportBar::ModeTabs::mouseDown (const juce::MouseEvent& e)
+{
+    if (onPick)
+        onPick (e.x > getWidth() / 2 ? 1 : 0);
+}
+
 void TransportBar::ModeTabs::paint (juce::Graphics& g)
 {
     auto r = getLocalBounds();
-    auto half = r.removeFromLeft (r.getWidth() / 2);
+    auto patHalf = r.removeFromLeft (r.getWidth() / 2);
+    auto songHalf = r;
 
     g.setColour (fltheme::windowBg);
-    g.fillRoundedRectangle (r.toFloat(), 3.0f);
-    g.fillRoundedRectangle (half.toFloat(), 3.0f);
-    g.setColour (fltheme::accent);
-    g.fillRoundedRectangle (half.toFloat().reduced (1.0f), 3.0f);
+    g.fillRoundedRectangle (patHalf.toFloat(), 3.0f);
+    g.fillRoundedRectangle (songHalf.toFloat(), 3.0f);
+
+    if (selected == 0)
+    {
+        g.setColour (fltheme::accent);
+        g.fillRoundedRectangle (patHalf.toFloat().reduced (1.0f), 3.0f);
+    }
+    else
+    {
+        g.setColour (fltheme::accentDim.withAlpha (0.55f));
+        g.fillRoundedRectangle (songHalf.toFloat().reduced (1.0f), 3.0f);
+    }
 
     g.setFont (juce::FontOptions (13.0f, juce::Font::bold));
-    g.setColour (juce::Colours::black);
-    g.drawText ("PAT", half, juce::Justification::centred);
-    g.setColour (fltheme::dimText);
-    g.drawText ("SONG", r, juce::Justification::centred);
+    g.setColour (selected == 0 ? juce::Colours::black : fltheme::dimText);
+    g.drawText ("PAT", patHalf, juce::Justification::centred);
+    g.setColour (selected == 1 ? juce::Colours::white : fltheme::dimText);
+    g.drawText ("SONG", songHalf, juce::Justification::centred);
 }

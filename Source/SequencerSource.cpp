@@ -17,8 +17,10 @@ void SequencerSource::getNextAudioBlock (const juce::AudioSourceChannelInfo& inf
         pending.clear();
 
         std::shared_ptr<const Snapshot> snap = snapshot;
+        std::shared_ptr<const SongSnapshot> ssong = songSnapshot;
+        const bool song = songMode.load();
 
-        if (snap != nullptr && snap->numSteps > 0 && playing.load())
+        if (snap != nullptr && snap->numSteps > 0 && playing.load() && ! song)
         {
             const double sps = (60.0 / juce::jmax (1.0, bpm.load()) / 4.0) * sampleRate;
             int pos = 0;
@@ -31,6 +33,27 @@ void SequencerSource::getNextAudioBlock (const juce::AudioSourceChannelInfo& inf
                     triggerStep (*snap, step, pos);
                     stepIndex.store (step);
                     counter = (step + 1) % snap->numSteps;
+                    phase += sps;
+                }
+
+                const double run = std::min ((double) (n - pos), phase);
+                pos += (int) run;
+                phase -= run;
+            }
+        }
+        else if (ssong != nullptr && ssong->totalSteps > 0 && playing.load() && song)
+        {
+            const double sps = (60.0 / juce::jmax (1.0, bpm.load()) / 4.0) * sampleRate;
+            int pos = 0;
+
+            while (pos < n)
+            {
+                if (phase <= 0.0)
+                {
+                    const int step = counter % ssong->totalSteps;
+                    triggerSongStep (*ssong, step, pos);
+                    stepIndex.store (step);
+                    counter = (step + 1) % ssong->totalSteps;
                     phase += sps;
                 }
 
